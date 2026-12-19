@@ -85,3 +85,84 @@ export function readPair(vol) {
   const all = alone + follows;
   return { link: own.link, weight: follows / all, move: move / all };
 }
+
+// A leaky displacement from a moving fair value. The return on each
+// channel is fitted to intercept - speed * previous displacement.
+// Integrate the intercept with a zero-centred normal prior, so a slow
+// trend is not automatically sold as an excursion. All hours are closed.
+const MEMORY = 0.976;
+const SPEEDS = [0, 0.004, 0.009, 0.016];
+const MASSES = [0.48, 0.20, 0.20, 0.12];
+
+function channel() {
+  return { gap: 0, r: 0, g: 0, gg: 0, rg: 0, mass: 0 };
+}
+
+function accrue(a, r, variance, valid) {
+  if (valid) {
+    const w = min(1.25, 9 / (8 + r * r / variance)) / variance;
+    a.mass += w;
+    a.r += r * w;
+    a.g += a.gap * w;
+    a.gg += a.gap * a.gap * w;
+    a.rg += r * a.gap * w;
+  }
+  a.gap = MEMORY * a.gap + r;
+}
+
+function evidence(a, variance, strength) {
+  const mass = a.mass + YEAR / (strength * strength * variance);
+  return {
+    gap: a.gap - a.g / mass,
+    score: a.r * a.g / mass - a.rg,
+    info: max(0, a.gg - a.g * a.g / mass),
+  };
+}
+
+// Leave the potentially mean-reverting pair out of the market witness.
+function factorAt(vol, t) {
+  const { beta, iv, r } = vol, row = t * M;
+  let sum = 0, w = 0;
+  for (let i = 0; i < M; i++) {
+    if (i === JITOSOL) continue;
+    const p = beta[i] / iv[row + i];
+    sum += p * r[row + i];
+    w += p * beta[i];
+  }
+  return { move: sum / w, extra: 1 / w };
+}
+
+function averageSpeed(signals) {
+  const logMass = SPEEDS.map((s, j) => {
+    let logWeight = log(MASSES[j]);
+    for (const a of signals) logWeight += 0.75 * s * (a.score - 0.5 * s * a.info);
+    return logWeight;
+  });
+  const top = max(...logMass);
+  let total = 0, value = 0;
+  for (let i = 0; i < SPEEDS.length; i++) {
+    const p = exp(logMass[i] - top);
+    total += p;
+    value += p * SPEEDS[i];
+  }
+  return value / total;
+}
+
+export function fairMove(vol) {
+  const { n, r, beta, iv, mv, own, market, ok } = vol;
+  const legs = Array.from({ length: M }, channel), common = channel();
+  for (let t = 0; t < n; t++) {
+    const { move, extra } = factorAt(vol, t);
+    accrue(common, move, mv[t] + extra, ok[t]);
+    for (let i = 0; i < M; i++) {
+      const row = t * M + i;
+      accrue(legs[i], r[row] - beta[i] * move, iv[row], ok[t]);
+    }
+  }
+  const factors = evidence(common, market, 2);
+  const stats = legs.map((a, i) => evidence(a, own[i], 6));
+  const speed = averageSpeed([factors, ...stats.filter((_, i) => i !== JITOSOL)]);
+  const marketMove = -speed * factors.gap;
+  const residual = stats.map((a) => -speed * a.gap);
+  return { marketMove, residual };
+}
